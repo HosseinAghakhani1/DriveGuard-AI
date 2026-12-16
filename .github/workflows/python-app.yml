@@ -1,0 +1,37 @@
+name: DriveGuard AI CI
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.10'
+
+      - name: Install PyTorch
+        run: |
+          python -m pip install --upgrade pip
+          pip install torch==2.5.1 --index-url https://download.pytorch.org/whl/cpu
+          pip install numpy
+
+      - name: Check Python syntax
+        run: python -m py_compile "DriveGuard_Integrated_v10 (1).py"
+
+      - name: Test PyTorch
+        run: python -c "import torch; print(torch.__version__); print(torch.rand(3,3))"
+
+      - name: Check application
+        run: python "DriveGuard_Integrated_v10 (1).py" --help
