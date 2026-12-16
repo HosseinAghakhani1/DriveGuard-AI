@@ -48,7 +48,7 @@ All positions below are two-dimensional. Forecasts are relative to the last obse
 ### Kinematic motion hypotheses
 
 $$
-v_{t+1}=\operatorname{clip}(v_t+a_k\Delta t,0,35)
+v_{t+1}=\min(35,\max(0,v_t+a_k\Delta t))
 $$
 
 $$
@@ -144,7 +144,11 @@ Monte Carlo sampling combines learned per-agent mode probabilities with residual
 The raw Monte Carlo risk is the fraction of sampled joint futures containing at least one collision. The disc-distance threshold is 2.5 m, and the event is checked at discrete forecast steps.
 
 $$
-\widehat{q}=\frac{1}{M}\sum_{s=1}^{M}\mathbf{1}\left[\min_{i<j,t}\left\lVert P_{i,t}^{(s)}-P_{j,t}^{(s)}\right\rVert_2<2.5\right]
+\widehat{q}=\frac{1}{M}\sum_{s=1}^{M}\mathbf{1}[d_s\lt 2.5]
+$$
+
+$$
+d_s=\min_{i\lt j,t}\|p_{i,t}^{(s)}-p_{j,t}^{(s)}\|_2
 $$
 
 Brier score is the mean squared error between calibrated event probabilities and binary outcomes.
