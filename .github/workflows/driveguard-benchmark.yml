@@ -1,0 +1,44 @@
+name: DriveGuard V18 V19 comparison
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  benchmark:
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+    strategy:
+      fail-fast: false
+      matrix:
+        model: [v18, v19]
+        seed: [42, 43, 44]
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.10'
+
+      - name: Install dependencies
+        run: |
+          pip install torch==2.5.1 --index-url https://download.pytorch.org/whl/cpu
+          pip install numpy
+
+      - name: Train and evaluate
+        shell: bash
+        run: |
+          extra=()
+          if [ '${{ matrix.model }}' = v19 ]; then
+            extra=(--tcn --deviation --risk-attention --svd-rank 8 --proposals --coverage)
+          fi
+          python -u DriveGuard_v19_final.py --probabilistic --cache-scenes --obb --ccd --epochs 100 --train 20000 --eval 256 --risk-cal 1024 --batch 32 --seed ${{ matrix.seed }} --output results "${extra[@]}"
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: DriveGuard-${{ matrix.model }}-${{ matrix.seed }}
+          path: results/
