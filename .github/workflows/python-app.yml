@@ -11,7 +11,7 @@ permissions:
 jobs:
   benchmark:
     runs-on: ubuntu-latest
-    timeout-minutes: 60
+    timeout-minutes: 180
 
     steps:
       - uses: actions/checkout@v4
@@ -32,7 +32,7 @@ jobs:
 
       - name: Train and evaluate DriveGuard
         run: |
-          python -u "DriveGuard_Integrated_v10 (1).py" --epochs 10 --train 1024 --eval 256 --risk-cal 512 --batch 16 --seed 42 --output results
+          python -u "DriveGuard_Integrated_v10 (1).py" --epochs 100 --train 20000 --eval 256 --risk-cal 512 --batch 32 --seed 42 --output results
 
       - name: Upload benchmark results
         if: always()
