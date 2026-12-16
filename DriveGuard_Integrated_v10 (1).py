@@ -1,0 +1,185 @@
+"""DriveGuard research prototype: synthetic two-lane trajectory forecasting.
+Requires PyTorch. Not validated for real driving. Run --help for options.
+"""
+import argparse, json, os, math, html
+import torch
+from torch import nn
+from torch.utils.data import Dataset, DataLoader
+F=25
+class PhysicsSix(torch.nn.Module):
+ def forward(self,x,m):
+  t=torch.arange(4,device=x.device)*.2; w=m[:,:,-4:].float(); tc=(t-(w*t).sum(-1,keepdim=True)/w.sum(-1,keepdim=True).clamp_min(1))*w
+  v=(tc[...,None]*(x[:,:,-4:]-x[:,:,-1:])).sum(-2)/tc.square().sum(-1,keepdim=True).clamp_min(1e-6)
+  speed=v.norm(dim=-1).clamp(0,35); yaw=torch.atan2(v[...,1],v[...,0]); p=torch.zeros_like(v)[:,:,None].expand(-1,-1,6,-1).clone(); speed=speed[:,:,None].expand(-1,-1,6); yaw=yaw[:,:,None].expand_as(speed)
+  acc=x.new_tensor([0,-3,2,0,0,-6]); steer=x.new_tensor([0,0,0,.035,-.035,0]); path=[]
+  for i in range(25):
+   new=(speed+acc*.2).clamp(0,35); mid=(speed+new)/2; dy=mid/2.7*steer.tan()*.2; p=p+.2*mid[...,None]*torch.stack(((yaw+dy/2).cos(),(yaw+dy/2).sin()),-1); yaw=yaw+dy; speed=new; path.append(p)
+  return torch.stack(path,-2)
+
+class Traffic(Dataset):
+ def __init__(self,n,seed,shift=False, stress=False): self.n=n; self.seed=seed; self.shift=shift; self.stress=stress
+ def __len__(self): return self.n
+ def __getitem__(self,i):
+  g=torch.Generator().manual_seed(self.seed+i); v=(18 if self.shift else 8)+torch.rand(6,generator=g)*8; lane=torch.arange(6)%2; p=torch.stack((torch.arange(6)*9.+torch.rand(6,generator=g)*3,lane*3.6),1); target=p[:,1].clone(); seq=[]; switch_time=int(torch.randint(6,23,(1,),generator=g)); brake_time=int(torch.randint(12,28,(1,),generator=g)); brake_agent=int(torch.randint(0,6,(1,),generator=g)); brake=bool(torch.rand((),generator=g)<.35)
+  if self.stress and i%2==0:
+   p[2,0]=p[0,0]+8+torch.rand((),generator=g)*4; v[0]=18; v[2]=8; brake=True; brake_agent=2; brake_time=12
+  for t in range(37):
+   seq.append(p.clone()); d=p[None]-p[:,None]; valid=(d[...,0]>0)&(d[...,1].abs()<2); gap,idx=d[...,0].masked_fill(~valid,1000).min(-1); a=torch.where(valid.any(-1),(.5*(v[idx]-v)+.15*(gap-5-1.2*v)).clamp(-5,2),torch.zeros_like(v)); switch=(gap<18)&(t==switch_time); target=torch.where(switch,3.6-target,target); a[brake_agent]=-5 if brake and brake_time<=t<brake_time+5 else a[brake_agent]; v=(v+.2*a).clamp(0,30); p=p.clone(); p[:,0]+=.2*v; p[:,1]+=.2*(target-p[:,1]).clamp(-1.5,1.5)
+  s=torch.stack(seq,1); obs=s[:,:12].clone(); obs[:,:-1]+=torch.randn(6,11,2,generator=g)*.08; return obs,s[:,12:]-s[:,11:12],torch.ones(6,12,dtype=torch.bool),0
+class Joint(nn.Module):
+ def __init__(self):
+  super().__init__(); self.base=PhysicsSix(); self.net=nn.Sequential(nn.Linear(8,64),nn.GELU(),nn.Linear(64,4)); nn.init.zeros_(self.net[-1].weight); nn.init.zeros_(self.net[-1].bias)
+ def forward(self,x,m):
+  p=x[:,:,-1]; v=(p-x[:,:,-4])/.6; d=p[:,None]-p[:,:,None]; valid=(d[...,0]>0)&(d[...,1].abs()<2); gap,idx=d[...,0].masked_fill(~valid,100).min(-1); dv=v[...,0].gather(1,idx)-v[...,0]; z=torch.stack((v[...,0]/20,v[...,1],gap/30,dv/10,valid.any(-1).float(),p[...,1]/3.6,(x[:,:,-1,1]-x[:,:,0,1]),(v[...,0]-(x[:,:,-4,0]-x[:,:,-7,0])/.6)), -1); c=self.net(z); t=torch.arange(1,26,device=x.device)*.2; delta=c[:,:,:2,None]*t+c[:,:,2:,None]*t.square(); return self.base(x,m)+delta.transpose(-1,-2)[:,:,None]
+
+class Diverse(Joint):
+ def __init__(self):
+  super().__init__(); self.mode=nn.Sequential(nn.Linear(8,64),nn.GELU(),nn.Linear(64,24)); nn.init.zeros_(self.mode[-1].weight); nn.init.zeros_(self.mode[-1].bias)
+ def forward(self,x,m):
+  p=x[:,:,-1]; v=(p-x[:,:,-4])/.6; d=p[:,None]-p[:,:,None]; valid=(d[...,0]>0)&(d[...,1].abs()<2); gap,idx=d[...,0].masked_fill(~valid,100).min(-1); dv=v[...,0].gather(1,idx)-v[...,0]; z=torch.stack((v[...,0]/20,v[...,1],gap/30,dv/10,valid.any(-1).float(),p[...,1]/3.6,x[:,:,-1,1]-x[:,:,0,1],v[...,0]-(x[:,:,-4,0]-x[:,:,-7,0])/.6),-1)
+  c=self.mode(z).reshape(*z.shape[:-1],6,2,2); t=torch.arange(1,26,device=x.device)*.2; delta=c[...,0,:].unsqueeze(-2)*t[:,None]+c[...,1,:].unsqueeze(-2)*t[:,None].square(); return super().forward(x,m)+delta
+
+def prediction(model,x,m):
+    if model is None:
+        return (x[:,:,-1]-x[:,:,-2])[:,:,None,None,:]*torch.arange(1,F+1,device=x.device)[None,None,None,:,None]
+    out=model(x,m); return out[1] if isinstance(out,tuple) else out
+
+@torch.no_grad()
+def evaluate(model,loader,device):
+    if model is not None: model.eval()
+    sums=torch.zeros(3); n=0
+    for x,y,m,_ in loader:
+        x,y,m=x.to(device),y.to(device),m.to(device); err=(prediction(model,x,m)-y[:,:,None]).norm(dim=-1)
+        sums+=torch.stack((err.mean(-1).amin(-1).sum(),err[...,-1].amin(-1).sum(),(err[...,-1].amin(-1)>2).sum())).cpu(); n+=y.shape[0]*y.shape[1]
+    return dict(zip(('minADE','minFDE','miss_rate'),(sums/n).tolist()))
+
+
+def scene_scores(mu,y):
+    return (mu-y[:,:,None]).norm(dim=-1).amax(-1).amin(-1).amax(-1)
+
+def conformal_quantile(scores,alpha=.05):
+    if scores.numel()==0 or not torch.isfinite(scores).all(): raise ValueError('Invalid calibration scores')
+    k=math.ceil((scores.numel()+1)*(1-alpha))
+    if k>scores.numel(): return float('inf')
+    if k<=0: return float('-inf')
+    return scores.flatten().kthvalue(k).values.item()
+
+class AdaptiveCalibration:
+    def __init__(self,scores,alpha=.05,gamma=.005):
+        self.scores=scores.detach().cpu(); self.target=self.alpha=alpha; self.gamma=gamma
+    def threshold(self): return conformal_quantile(self.scores,self.alpha)
+    def observe(self,score,issued_threshold):
+        error=float(score>issued_threshold); self.alpha+=self.gamma*(self.target-error); return error
+
+class OODDetector:
+    def fit(self,features):
+        self.mean=features.mean(0); z=features-self.mean
+        cov=z.T@z/max(1,len(z)-1); self.precision=torch.linalg.pinv(cov+torch.eye(z.shape[-1],device=z.device)*.01)
+        return self
+    def score(self,features):
+        z=features-self.mean; return ((z@self.precision)*z).sum(-1).clamp_min(0)
+
+@torch.no_grad()
+def collision_risk(logits,mu,sigma,origin,samples=128,radius=2.5,residuals=None):
+    # Independent agent modes and Gaussian residuals; disc approximation.
+    b,a,k,t,d=mu.shape
+    idx=torch.multinomial(logits.softmax(-1).reshape(b*a,k),samples,replacement=True).reshape(b,a,samples)
+    ix=idx[...,None,None].expand(b,a,samples,t,d)
+    noise=sigma.gather(2,ix)*torch.randn(b,a,samples,t,d,device=mu.device) if residuals is None else residuals[torch.randint(len(residuals),(b,a,samples),device=mu.device)]
+    paths=mu.gather(2,ix)+noise+origin[:,:,None,None,:]
+    dist=(paths[:,1:]-paths[:,:1]).norm(dim=-1)
+    return (dist<radius).any(-1).any(1).float().mean(-1)
+
+
+
+@torch.no_grad()
+def collect(model,loader,device):
+    model.eval(); rows=[]
+    for x,y,m,_ in loader:
+        x,y,m=x.to(device),y.to(device),m.to(device)
+        mu=model(x,m); v=(x[:,:,-1]-x[:,:,-4])/.6
+        p=x[:,:,-1]; d=p[:,None]-p[:,:,None]; valid=(d[...,0]>0)&(d[...,1].abs()<2); gap,idx=d[...,0].masked_fill(~valid,100).min(-1); closing=(v[...,0]-v[...,0].gather(1,idx)).clamp_min(0); ttc=torch.where(valid.any(-1),gap/closing.clamp_min(.1),100.); features=torch.cat((v.mean(1),v.std(1),gap.amin(1,keepdim=True),ttc.amin(1,keepdim=True).clamp_max(100)),1)
+        rows.append((features.cpu(),mu.cpu(),y.cpu(),x[:,:,-1].cpu()))
+    return tuple(torch.cat(z) for z in zip(*rows))
+
+def diagnostics(model,train,cal,riskcal,test,ood,device):
+    torch.manual_seed(2026)
+    tr=collect(model,train,device); ca=collect(model,cal,device)
+    detector=OODDetector().fit(tr[0]); threshold=conformal_quantile(detector.score(ca[0]),.05)
+    # Empirical mixture weights and residual scale from calibration only.
+    err=(ca[1]-ca[2][:,:,None]).norm(dim=-1).mean(-1)
+    winner=err.argmin(-1); weights=torch.bincount(winner.flatten(),minlength=6).float()+1
+    selected=ca[1].gather(2,winner[...,None,None,None].expand(-1,-1,1,F,2)).squeeze(2)
+    scale=(selected-ca[2]).square().mean((0,1)).sqrt().clamp_min(.05)
+    def raw(data):
+        feat,mu,y,origin=data
+        logits=weights.log().expand(*mu.shape[:3]); sigma=scale.expand_as(mu)
+        risk=collision_risk(logits,mu,sigma,origin,residuals=(ca[2]-selected).reshape(-1,F,2))
+        actual=y+origin[:,:,None,:]
+        event=((actual[:,1:]-actual[:,:1]).norm(dim=-1)<2.5).any(-1).any(-1).float()
+        return risk,event
+    r,e=raw(collect(model,riskcal,device))
+    prior=(e.sum()+1)/(len(e)+2)
+    if int(e.sum()) < 10 or int((1-e).sum()) < 10:
+        # Insufficient support: retain raw risk rather than fit unstable shrinkage.
+        eligible=False
+    else: eligible=True
+    # Fit shrinkage on a separate calibration split, never on test.
+    grid=torch.linspace(0,1,21)
+    candidates=prior+grid[:,None]*(r-prior)
+    blend=grid[(candidates-e).square().mean(1).argmin()] if eligible else torch.tensor(1.)
+    result={'risk_calibration':{'n':len(e),'events':int(e.sum()),'prior':float(prior),'blend':float(blend),'fit_supported':eligible}}
+    for name,loader in [('id',test),('ood',ood),('stress',DataLoader(Traffic(len(test.dataset),700000,stress=True),batch_size=test.batch_size))]:
+        data=collect(model,loader,device); risk,event=raw(data)
+        calibrated=prior+blend*(risk-prior)
+        result[name]={'ood_alert_rate':float((detector.score(data[0])>threshold).float().mean()),'raw_brier':float((risk-event).square().mean()),'brier':float((calibrated-event).square().mean()),'event_rate':float(event.mean()),'mean_risk':float(calibrated.mean()),'constant_brier':float((event-prior).square().mean())}
+    return result
+
+def dashboard(report,path):
+    body=''.join('<tr><th>'+html.escape(k)+'</th><td>'+html.escape(json.dumps(v,indent=2))+'</td></tr>' for k,v in report.items())
+    with open(path,'w',encoding='utf-8') as f: f.write('<!doctype html><meta charset="utf-8"><title>DriveGuard evaluation</title><style>body{font:16px system-ui;max-width:900px;margin:40px auto;background:#101827;color:#eee}td,th{padding:14px;border-bottom:1px solid #536078;text-align:left;white-space:pre-wrap;vertical-align:top}</style><h1>DriveGuard | Research evaluation</h1><p>Synthetic data only. Not a driving safety system.</p><table>'+body+'</table>')
+
+def main():
+    parser=argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--epochs',type=int,default=10)
+    parser.add_argument('--train',type=int,default=1024)
+    parser.add_argument('--eval',type=int,default=128)
+    parser.add_argument('--risk-cal',type=int,default=512)
+    parser.add_argument('--batch',type=int,default=32)
+    parser.add_argument('--seed',type=int,default=44)
+    parser.add_argument('--resume',action='store_true')
+    parser.add_argument('--output',default='driveguard_results')
+    args=parser.parse_args()
+    if not (0<args.train<100000 and 0<args.eval<100000 and args.epochs>0 and args.batch>0): parser.error('Invalid sizes')
+    torch.set_num_threads(2); torch.manual_seed(args.seed)
+    device='cuda' if torch.cuda.is_available() else 'cpu'
+    os.makedirs(args.output,exist_ok=True)
+    train=Traffic(args.train,100000); val=DataLoader(Traffic(args.eval,200000),batch_size=args.batch); cal=DataLoader(Traffic(args.eval,300000),batch_size=args.batch); test=DataLoader(Traffic(args.eval,400000),batch_size=args.batch)
+    model=Diverse().to(device); opt=torch.optim.AdamW(model.parameters(),lr=.001); best=float('inf'); history=[]
+    path=os.path.join(args.output,'best.pt')
+    start=0; checkpoint=os.path.join(args.output,'checkpoint.pt')
+    if args.resume:
+        state=torch.load(checkpoint,map_location=device,weights_only=True); model.load_state_dict(state['model']); opt.load_state_dict(state['optimizer']); start=state['epoch']; best=state['best']; history=state['history']
+    for epoch in range(start,args.epochs):
+        model.train()
+        for x,y,m,_ in DataLoader(train,batch_size=args.batch,shuffle=True,generator=torch.Generator().manual_seed(args.seed+epoch)):
+            x,y,m=x.to(device),y.to(device),m.to(device); opt.zero_grad(); err=(model(x,m)-y[:,:,None]).norm(dim=-1); loss=err.mean(-1).amin(-1).mean()+.2*err[...,-1].amin(-1).mean(); loss.backward(); nn.utils.clip_grad_norm_(model.parameters(),1.,error_if_nonfinite=True); opt.step()
+        metrics=evaluate(model,val,device); history.append(metrics); print(epoch+1,metrics,flush=True)
+        if metrics['minADE']<best:
+            best=metrics['minADE']; torch.save(model.state_dict(),path+'.tmp'); os.replace(path+'.tmp',path)
+        torch.save(dict(model=model.state_dict(),optimizer=opt.state_dict(),epoch=epoch+1,best=best,history=history),checkpoint+'.tmp'); os.replace(checkpoint+'.tmp',checkpoint)
+    model.load_state_dict(torch.load(path,map_location=device,weights_only=True)); model.eval()
+    def scores(loader):
+        with torch.no_grad(): return torch.cat([scene_scores(model(x.to(device),m.to(device)),y.to(device)).cpu() for x,y,m,_ in loader])
+    q=conformal_quantile(scores(cal)); coverage=float((scores(test)<=q).float().mean())
+    report=dict(device=device,config=vars(args),history=history,constant_velocity=evaluate(None,test,device),physics=evaluate(PhysicsSix().to(device),test,device),model=evaluate(model,test,device),scene_coverage=coverage,conformal_radius_m=q if math.isfinite(q) else None)
+    agent_scores=lambda loader: torch.cat([(prediction(model,x.to(device),m.to(device))-y.to(device)[:,:,None]).norm(dim=-1).amax(-1).amin(-1).cpu().flatten() for x,y,m,_ in loader])
+    with torch.no_grad():
+        aq=conformal_quantile(agent_scores(cal).reshape(-1,6)[:,0]); report["agent_radius_m"]=aq if math.isfinite(aq) else None; report["agent_coverage"]=float((agent_scores(test).reshape(-1,6)[:,0]<=aq).float().mean()); report["agent_calibration_scope"]="fixed agent index 0, independent scenes"
+    report['diagnostics']=diagnostics(model,DataLoader(train,batch_size=args.batch),cal,DataLoader(torch.utils.data.ConcatDataset([Traffic(args.risk_cal,600000),Traffic(args.risk_cal,800000,stress=True)]),batch_size=args.batch),test,DataLoader(Traffic(args.eval,500000,True),batch_size=args.batch),device)
+    with open(os.path.join(args.output,'README.md'),'w',encoding='utf-8') as f: f.write('# DriveGuard AI\n\nResearch prototype for multimodal trajectory forecasting.\n\n## Run\n`python DriveGuard_Integrated_v10.py --epochs 10 --train 1024 --eval 128`\n\nRequires Python 3.10+ and PyTorch. Synthetic two-lane scenes include randomized spacing, lane-change timing, braking and observation noise. Independent train, validation, calibration, risk calibration and test splits. Metrics and HTML dashboard are generated locally. Not validated for real driving.\n\n## References (inspiration, not reproductions)\n- Motion Transformer: https://arxiv.org/abs/2209.13508\n- Safe Planning with Conformal Prediction: https://arxiv.org/abs/2210.10254\n')
+    report['limitations']=['Stress test is a separate synthetic distribution; risk calibration uses a nominal/stress mixture; prevalence may differ from deployment', 'Synthetic two-lane traffic only', 'Independent agent sampling and disc collision geometry', 'MLP residual model, not Transformer', 'No real-world safety guarantee']
+    dashboard(report,os.path.join(args.output,'dashboard.html'))
+    with open(os.path.join(args.output,'metrics.json'),'w') as f: json.dump(report,f,indent=2,allow_nan=False)
+    print(json.dumps(report,indent=2))
+if __name__=='__main__': main()
