@@ -1,4 +1,4 @@
-name: DriveGuard AI CI
+name: DriveGuard AI Full Benchmark
 
 on:
   push:
@@ -9,9 +9,9 @@ permissions:
   contents: read
 
 jobs:
-  test:
+  benchmark:
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 60
 
     steps:
       - uses: actions/checkout@v4
@@ -21,7 +21,7 @@ jobs:
         with:
           python-version: '3.10'
 
-      - name: Install PyTorch
+      - name: Install dependencies
         run: |
           python -m pip install --upgrade pip
           pip install torch==2.5.1 --index-url https://download.pytorch.org/whl/cpu
@@ -30,8 +30,14 @@ jobs:
       - name: Check Python syntax
         run: python -m py_compile "DriveGuard_Integrated_v10 (1).py"
 
-      - name: Test PyTorch
-        run: python -c "import torch; print(torch.__version__); print(torch.rand(3,3))"
+      - name: Train and evaluate DriveGuard
+        run: |
+          python -u "DriveGuard_Integrated_v10 (1).py" --epochs 10 --train 1024 --eval 256 --risk-cal 512 --batch 16 --seed 42 --output results
 
-      - name: Check application
-        run: python "DriveGuard_Integrated_v10 (1).py" --help
+      - name: Upload benchmark results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: DriveGuard-Benchmark
+          path: results/
+
